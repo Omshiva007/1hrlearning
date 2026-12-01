@@ -1,26 +1,39 @@
 FROM node:20-alpine AS base
+
 RUN apk add --no-cache libc6-compat openssl
 WORKDIR /app
 
-FROM base AS deps
-COPY apps/backend/package*.json ./apps/backend/
-COPY packages/shared/package*.json ./packages/shared/
-RUN cd apps/backend && npm ci --only=production
+FROM base AS dependencies
 
-FROM base AS builder
+# Install from the workspace lockfile so the deployed dependency graph exactly matches local and CI builds.
+COPY package.json package-lock.json ./
+COPY apps/backend/package.json ./apps/backend/package.json
+COPY packages/shared/package.json ./packages/shared/package.json
+RUN npm ci
+
+FROM dependencies AS builder
+
 COPY packages/shared ./packages/shared
 COPY apps/backend ./apps/backend
-COPY --from=deps /app/apps/backend/node_modules ./apps/backend/node_modules
-WORKDIR /app/apps/backend
-RUN npx prisma generate
-RUN npm run build
+
+# The backend imports the compiled shared workspace, and Prisma must generate its runtime client before TypeScript builds.
+RUN npm run build --workspace=@1hrlearning/shared
+RUN npm run prisma:generate --workspace=@1hrlearning/backend
+RUN npm run build --workspace=@1hrlearning/backend
 
 FROM base AS runner
+
 ENV NODE_ENV=production
-WORKDIR /app
-COPY --from=builder /app/apps/backend/dist ./dist
-COPY --from=builder /app/apps/backend/node_modules ./node_modules
-COPY --from=builder /app/apps/backend/prisma ./prisma
-COPY --from=builder /app/apps/backend/package.json ./package.json
+
+# Preserve npm's workspace links and generated Prisma client while excluding all source-only repository content.
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/package.json ./package.json
+COPY --from=builder /app/apps/backend/package.json ./apps/backend/package.json
+COPY --from=builder /app/apps/backend/dist ./apps/backend/dist
+COPY --from=builder /app/apps/backend/prisma ./apps/backend/prisma
+COPY --from=builder /app/packages/shared/package.json ./packages/shared/package.json
+COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
+
 EXPOSE 4000
-CMD ["node", "dist/server.js"]
+
+CMD ["node", "apps/backend/dist/server.js"]
